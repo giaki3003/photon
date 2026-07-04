@@ -1273,6 +1273,104 @@ mod test {
         Ok(())
     }
 
+    // disconnecting a 2WPD spanning multiple withdrawal-bundle event blocks
+    // must remove the withdrawal_bundle_event_blocks row for the *latest*
+    // event block (the one `connect` stored), not the earliest one seen while
+    // iterating the blocks in reverse
+    #[test]
+    fn disconnect_withdrawal_event_block_uses_latest_of_multiple_blocks()
+    -> anyhow::Result<()> {
+        let (env, state) = fresh_state(
+            "disconnect_withdrawal_event_block_uses_latest_of_multiple_blocks",
+        )?;
+
+        let block_height = 5u32;
+        let older_m6id = M6id(bitcoin::Txid::from_byte_array([1; 32]));
+        let latest_m6id = M6id(bitcoin::Txid::from_byte_array([2; 32]));
+        let older_event_block_hash =
+            bitcoin::BlockHash::from_byte_array([10; 32]);
+        let latest_event_block_hash =
+            bitcoin::BlockHash::from_byte_array([20; 32]);
+        let surviving_event_block_hash =
+            bitcoin::BlockHash::from_byte_array([30; 32]);
+
+        let mut rwtxn = env.write_txn()?;
+        state.height.put(&mut rwtxn, &(), &block_height)?;
+        for m6id in [older_m6id, latest_m6id] {
+            state.withdrawal_bundles.put(
+                &mut rwtxn,
+                &m6id,
+                &(
+                    WithdrawalBundleInfo::Unknown,
+                    RollBack::new(
+                        WithdrawalBundleStatus::Submitted,
+                        block_height,
+                    ),
+                ),
+            )?;
+        }
+        // an older event block row (from a prior connect) that must survive
+        state.withdrawal_bundle_event_blocks.put(
+            &mut rwtxn,
+            &0,
+            &(surviving_event_block_hash, block_height - 1),
+        )?;
+        // the row `connect` stored for this 2WPD, holding the *latest* hash
+        state.withdrawal_bundle_event_blocks.put(
+            &mut rwtxn,
+            &1,
+            &(latest_event_block_hash, block_height),
+        )?;
+        rwtxn.commit()?;
+
+        // two distinct event blocks, older first then latest, matching the
+        // order `connect` iterates them
+        let two_way_peg_data = {
+            let mut block_info = LinkedHashMap::new();
+            block_info.insert(
+                older_event_block_hash,
+                BlockInfo {
+                    bmm_commitment: None,
+                    events: vec![BlockEvent::WithdrawalBundle(
+                        WithdrawalBundleEvent {
+                            m6id: older_m6id,
+                            status: WithdrawalBundleEventStatus::Submitted,
+                        },
+                    )],
+                },
+            );
+            block_info.insert(
+                latest_event_block_hash,
+                BlockInfo {
+                    bmm_commitment: None,
+                    events: vec![BlockEvent::WithdrawalBundle(
+                        WithdrawalBundleEvent {
+                            m6id: latest_m6id,
+                            status: WithdrawalBundleEventStatus::Submitted,
+                        },
+                    )],
+                },
+            );
+            TwoWayPegData { block_info }
+        };
+
+        let mut rwtxn = env.write_txn()?;
+        disconnect(&state, &mut rwtxn, &two_way_peg_data)?;
+        // the latest row is removed, the older row survives
+        anyhow::ensure!(
+            state
+                .withdrawal_bundle_event_blocks
+                .try_get(&rwtxn, &1)?
+                .is_none()
+        );
+        anyhow::ensure!(
+            state.withdrawal_bundle_event_blocks.try_get(&rwtxn, &0)?
+                == Some((surviving_event_block_hash, block_height - 1))
+        );
+        rwtxn.commit()?;
+        Ok(())
+    }
+
     fn seeded_public_key(idx: u32) -> bitcoin::CompressedPublicKey {
         let secp = Secp256k1::new();
         let mut key_bytes = [0_u8; 32];
